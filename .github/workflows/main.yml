@@ -41,6 +41,36 @@ jobs:
           fi
           npx cap sync android
 
+      - name: Apply Custom App Logo to Android Launcher Icons (Fix Capacitor Default Icon)
+        run: |
+          if [ -f "assets/icon.png" ]; then
+            python3 -m pip install --quiet pillow
+            rm -rf android/app/src/main/res/mipmap-anydpi-v26
+            rm -f android/app/src/main/res/drawable*/ic_launcher_foreground.*
+            rm -f android/app/src/main/res/mipmap-*/ic_launcher*.webp
+            python3 - << 'PY'
+          import os
+          from PIL import Image
+          src = Image.open("assets/icon.png").convert("RGBA")
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          res = "android/app/src/main/res"
+          for folder, sz in sizes.items():
+              d = os.path.join(res, folder)
+              os.makedirs(d, exist_ok=True)
+              resized = src.resize((sz, sz), Image.Resampling.LANCZOS)
+              resized.save(os.path.join(d, "ic_launcher.png"))
+              resized.save(os.path.join(d, "ic_launcher_round.png"))
+              resized.save(os.path.join(d, "ic_launcher_foreground.png"))
+          print("Replaced Capacitor default adaptive icons with custom app logo.")
+          PY
+          fi
+
       - name: Add Camera & Storage Permissions to AndroidManifest.xml
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
