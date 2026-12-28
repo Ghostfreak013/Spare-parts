@@ -1,9 +1,12 @@
-name: Build Utility Spare Parts Android APK
+name: Build Signed Utility Spare Parts APK & OTA Release
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -22,6 +25,31 @@ jobs:
           fi
           ls -la
 
+      - name: Read App Version & Compute Version Code
+        id: ver
+        run: |
+          APP_VER=$(node -p "require('./package.json').version || '2.0.0'")
+          VER_CODE=$((200 + ${{ github.run_number }}))
+          echo "version=$APP_VER" >> $GITHUB_OUTPUT
+          echo "code=$VER_CODE" >> $GITHUB_OUTPUT
+          echo "Building versionName=$APP_VER, versionCode=$VER_CODE"
+
+      - name: Inject Optional Built-in GitHub Sync Token
+        env:
+          APP_GH_TOKEN: ${{ secrets.APP_GH_TOKEN }}
+        run: |
+          if [ -n "$APP_GH_TOKEN" ] && [ -f "www/index.html" ]; then
+            python3 - << 'PY'
+          import os, pathlib
+          p = pathlib.Path("www/index.html")
+          txt = p.read_text(encoding="utf-8")
+          tok = os.environ.get("APP_GH_TOKEN", "").strip()
+          if tok and "__BUILTIN_GH_TOKEN__" in txt:
+              p.write_text(txt.replace("__BUILTIN_GH_TOKEN__", tok), encoding="utf-8")
+              print("Injected APP_GH_TOKEN into www/index.html")
+          PY
+          fi
+
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
@@ -33,6 +61,16 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Cache Gradle Packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
       - name: Install Dependencies & Sync Capacitor Android
         run: |
           npm install
@@ -41,7 +79,7 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Apply Custom App Logo to Android Launcher Icons (Fix Capacitor Default Icon)
+      - name: Apply Custom App Logo to Android Launcher Icons
         run: |
           if [ -f "assets/icon.png" ]; then
             python3 -m pip install --quiet pillow
@@ -67,26 +105,107 @@ jobs:
               resized.save(os.path.join(d, "ic_launcher.png"))
               resized.save(os.path.join(d, "ic_launcher_round.png"))
               resized.save(os.path.join(d, "ic_launcher_foreground.png"))
-          print("Replaced Capacitor default adaptive icons with custom app logo.")
+          print("Applied custom app logo to all mipmap densities.")
           PY
           fi
 
-      - name: Add Camera & Storage Permissions to AndroidManifest.xml
+      - name: Add Camera, Storage & OTA Install Permissions to AndroidManifest.xml
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
-            sed -i '/<manifest/a \    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />' "$MANIFEST"
+            sed -i '/<manifest/a \    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />' "$MANIFEST"
+          elif ! grep -q "REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
+            sed -i '/<manifest/a \    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />' "$MANIFEST"
           fi
 
-      - name: Build Debug APK
+      - name: Configure Signed Release Build & Increment Version in build.gradle
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          APP_VER: ${{ steps.ver.outputs.version }}
+          VER_CODE: ${{ steps.ver.outputs.code }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > android/app/release-keystore.jks
+            echo "Using permanent GitHub Secret signing keystore."
+          else
+            echo "WARNING: KEYSTORE_BASE64 secret not set. Generating fallback keystore for this build."
+            keytool -genkeypair -v -keystore android/app/release-keystore.jks \
+              -alias utilityspares -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass utilityspares123 -keypass utilityspares123 \
+              -dname "CN=Utility Spare Parts, OU=Utility, O=Pioneer Polyleathers, L=Rudrapur, S=Uttarakhand, C=IN"
+            export KEYSTORE_PASSWORD="utilityspares123"
+            export KEY_ALIAS="utilityspares"
+            export KEY_PASSWORD="utilityspares123"
+          fi
+
+          python3 - << 'PY'
+          import os, re, pathlib
+          gradle_path = pathlib.Path("android/app/build.gradle")
+          txt = gradle_path.read_text(encoding="utf-8")
+          ver_name = os.environ["APP_VER"]
+          ver_code = os.environ["VER_CODE"]
+          ks_pass = os.environ.get("KEYSTORE_PASSWORD") or "utilityspares123"
+          ks_alias = os.environ.get("KEY_ALIAS") or "utilityspares"
+          key_pass = os.environ.get("KEY_PASSWORD") or ks_pass
+
+          txt = re.sub(r'versionCode\s+\d+', f'versionCode {ver_code}', txt)
+          txt = re.sub(r'versionName\s+"[^"]+"', f'versionName "{ver_name}"', txt)
+
+          signing_block = f'''
+              signingConfigs {{
+                  release {{
+                      storeFile file("release-keystore.jks")
+                      storePassword "{ks_pass}"
+                      keyAlias "{ks_alias}"
+                      keyPassword "{key_pass}"
+                  }}
+              }}
+          '''
+          if "signingConfigs" not in txt:
+              txt = txt.replace("buildTypes {", signing_block + "\n    buildTypes {", 1)
+
+          txt = re.sub(
+              r'(release\s*\{)',
+              r'\1\n            signingConfig signingConfigs.release',
+              txt,
+              count=1
+          )
+          gradle_path.write_text(txt, encoding="utf-8")
+          print(f"Configured build.gradle with versionCode={ver_code}, versionName={ver_name}, release signing.")
+          PY
+
+      - name: Build Signed Release APK
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleRelease
 
-      - name: Upload Utility Spare Parts APK
+      - name: Rename Release APK
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk "Utility-Spare-Parts-v${{ steps.ver.outputs.version }}.apk"
+          ls -lh "Utility-Spare-Parts-v${{ steps.ver.outputs.version }}.apk"
+
+      - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Utility-Spare-Parts-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: Utility-Spare-Parts-v${{ steps.ver.outputs.version }}-APK
+          path: Utility-Spare-Parts-v${{ steps.ver.outputs.version }}.apk
           retention-days: 30
+
+      - name: Publish GitHub Release for In-App OTA Update
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: Utility Spare Parts v${{ steps.ver.outputs.version }}
+          body: |
+            ### Utility Spare Parts Manager v${{ steps.ver.outputs.version }}
+            - Equipment Category Sheet Tabs (Air Compressor, Cooling Tower, Chiller, AHU, Air Washer, EOT Crane, Hoist, TFH & TSG, Pumps & Borewell, DOP Recovery)
+            - Easy Sheet View & Mobile Card View toggle
+            - In-App OTA Updater & 2-Way GitHub Excel Sync
+            - Signed Release APK (Build #${{ steps.ver.outputs.code }})
+          files: Utility-Spare-Parts-v${{ steps.ver.outputs.version }}.apk
+          draft: false
+          prerelease: false
