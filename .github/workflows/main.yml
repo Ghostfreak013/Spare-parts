@@ -154,8 +154,16 @@ jobs:
           txt = re.sub(r'versionCode\s+\d+', f'versionCode {ver_code}', txt)
           txt = re.sub(r'versionName\s+"[^"]+"', f'versionName "{ver_name}"', txt)
 
-          signing_block = f'''
-              signingConfigs {{
+          # Add signingConfig inside buildTypes.release BEFORE inserting signingConfigs
+          if "signingConfig signingConfigs.release" not in txt:
+              txt = re.sub(
+                  r'(buildTypes\s*\{\s*release\s*\{)',
+                  r'\1\n            signingConfig signingConfigs.release',
+                  txt,
+                  count=1
+              )
+
+          signing_block = f'''signingConfigs {{
                   release {{
                       storeFile file("release-keystore.jks")
                       storePassword "{ks_pass}"
@@ -167,12 +175,6 @@ jobs:
           if "signingConfigs" not in txt:
               txt = txt.replace("buildTypes {", signing_block + "\n    buildTypes {", 1)
 
-          txt = re.sub(
-              r'(release\s*\{)',
-              r'\1\n            signingConfig signingConfigs.release',
-              txt,
-              count=1
-          )
           gradle_path.write_text(txt, encoding="utf-8")
           print(f"Configured build.gradle with versionCode={ver_code}, versionName={ver_name}, release signing.")
           PY
